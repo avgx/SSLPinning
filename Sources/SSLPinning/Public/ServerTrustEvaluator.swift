@@ -5,13 +5,32 @@ import Security
 public final class ServerTrustEvaluator: @unchecked Sendable {
     private let policy: ServerTrustPolicy
 
+    /// Challenges arrive concurrently: `URLSession` bridges `async` delegate methods onto the cooperative pool,
+    /// and readers such as diagnostics probes touch the snapshots from their own tasks.
+    private let lock = NSLock()
+    private var _certificateChainsByHost: [String: [CertificateInfo]] = [:]
+    private var _trustStatusByHost: [String: SystemTrustStatus] = [:]
+
     /// Host → certificate chain from the last server-trust challenge for that host (sendable snapshots for UI).
-    public private(set) var certificateChainsByHost: [String: [CertificateInfo]] = [:]
+    public var certificateChainsByHost: [String: [CertificateInfo]] {
+        lock.withLock { _certificateChainsByHost }
+    }
+
     /// Host → trust status
-    public private(set) var trustStatusByHost: [String: SystemTrustStatus] = [:]
+    public var trustStatusByHost: [String: SystemTrustStatus] {
+        lock.withLock { _trustStatusByHost }
+    }
 
     public init(policy: ServerTrustPolicy) {
         self.policy = policy
+    }
+
+    private func store(_ status: SystemTrustStatus, host: String) {
+        lock.withLock { _trustStatusByHost[host] = status }
+    }
+
+    private func store(_ chain: [CertificateInfo], host: String) {
+        lock.withLock { _certificateChainsByHost[host] = chain }
     }
 
     public func evaluate(_ challenge: URLAuthenticationChallenge) -> TrustChallengeResult {
@@ -39,14 +58,14 @@ public final class ServerTrustEvaluator: @unchecked Sendable {
             )
         }
 
-        trustStatusByHost[host] = trust.evaluateSystemTrust()
+        store(trust.evaluateSystemTrust(), host: host)
 
         switch policy {
         case .system:
-            certificateChainsByHost[host] = snapshotCertificates(certificates)
+            store(snapshotCertificates(certificates), host: host)
             return TrustChallengeResult(disposition: .performDefaultHandling, credential: nil)
         case .trustEveryone:
-            certificateChainsByHost[host] = snapshotCertificates(certificates)
+            store(snapshotCertificates(certificates), host: host)
             return TrustChallengeResult(disposition: .useCredential, credential: URLCredential(trust: serverTrust))
         case .pinning(let pins):
             let presented: [CertificateInfo]
@@ -59,7 +78,7 @@ public final class ServerTrustEvaluator: @unchecked Sendable {
                     pinningError: .invalidServerTrust(host: host)
                 )
             }
-            certificateChainsByHost[host] = presented
+            store(presented, host: host)
             return evaluatePinning(
                 pins: pins,
                 requireSPKIOnly: false,
@@ -79,7 +98,7 @@ public final class ServerTrustEvaluator: @unchecked Sendable {
                     pinningError: .invalidServerTrust(host: host)
                 )
             }
-            certificateChainsByHost[host] = presented
+            store(presented, host: host)
             return evaluatePinning(
                 pins: pins,
                 requireSPKIOnly: true,
